@@ -22,4 +22,4 @@ vector embeddings.
 - [x] Stage 6 — Embeddings + similarity
 - [x] Stage 7 — SPRT engine
 - [x] Stage 8 — LLM diff + webhook
-- [ ] Stage 9 — Retry logic + DLQ
+- [x] Stage 9 — Retry logic + DLQ

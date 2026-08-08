@@ -120,9 +120,7 @@ Stage 9 - Retry logic and dead letter queue
 
 ## Current status
 
-Stages 1 through 8 complete. LLM diff summarization and webhook delivery implemented.
-When SPRT confirms a change, the system generates a human-readable summary
-and delivers it to the configured webhook endpoint with retry logic.
+Stages 1 through 9 complete. DLQ worker and API endpoints for managing failed webhook deliveries implemented.
 
 ## Key numbers
 
@@ -132,3 +130,4 @@ and delivers it to the configured webhook endpoint with retry logic.
 - Baseline sliding window: last 30 observations
 - Cold start minimum: 10 observations
 - Retry schedule: 5s, 25s, 125s before dead letter queue
+- DLQ max retries: 3

@@ -8,3 +8,22 @@ venv/
 node_modules/
 .DS_Store
 erl_crash.dump
+
+# Logs
+*.log
+api.log
+worker.log
+
+# Interview prep and personal documents
+INTERVIEW_PREP.md
+*.pdf
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+.DS_Store

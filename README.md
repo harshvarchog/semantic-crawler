@@ -1,236 +1,139 @@
-# Semantic Web Crawler & Intelligent Change Detection Engine
+# Semantic Web Crawler and Change Detection Engine
 
-A distributed system that monitors websites at the semantic zone level and fires alerts only when a statistically significant content change is detected — powered by SPRT hypothesis testing and chunk-level vector embeddings.
+Most page monitors alert you whenever the HTML changes. This one compares the **meaning** of each section of a page, and sends a webhook only when a statistical test says the change is real.
 
-## Tech Stack
-- Python, FastAPI, Playwright
-- sentence-transformers, pgvector, PostgreSQL
-- RabbitMQ, scipy, numpy, Anthropic Claude
+It renders pages in a real browser, splits them into named sections, turns each section into a vector embedding, and compares it with earlier crawls.
 
-## Status
-✅ Stage 9 — All stages complete! LLM diff summarization, webhook delivery, retry logic, and DLQ management operational.
+## How it works
 
----
-
-## 🚀 Quick Start (Docker Compose - Recommended)
-
-The easiest way to run the entire stack:
-
-1. **Set environment variables:**
-   ```bash
-   cp .env.example .env
-   # Edit .env and add your ANTHROPIC_API_KEY
-   ```
-
-2. **Start all services:**
-   ```bash
-   docker-compose up --build
-   ```
-
-   This starts:
-   - PostgreSQL with pgvector extension
-   - RabbitMQ (management UI at http://localhost:15672)
-   - FastAPI server (http://localhost:8000)
-   - Crawler worker
-   - DLQ worker
-
----
-
-## 📦 Local Setup (Without Docker)
-
-### Prerequisites
-- Python 3.10+
-- PostgreSQL with pgvector extension
-- RabbitMQ
-
-### Installation
-
-**On Windows:**
-```cmd
-setup.bat
+```
+POST /monitor -> RabbitMQ -> crawler worker -> PostgreSQL + pgvector
+                                  |
+                                  +-> change found -> LLM summary -> webhook
+                                                                       |
+                                                 3 failed attempts -> dead letter queue
 ```
 
-**On Unix/macOS:**
+1. **Queue:** FastAPI accepts a URL and a webhook address and puts a job on a durable RabbitMQ queue.
+2. **Render:** a worker loads the page in headless Chromium with Playwright, so JavaScript-heavy pages work.
+3. **Split:** the page is divided into zones using semantic HTML tags (`header`, `nav`, `main`, `article`, `section`, `aside`, `footer`) and headings. Zones are named after their heading, not their position.
+4. **Embed:** each zone becomes a 384-dimension vector with `all-MiniLM-L6-v2`, stored in PostgreSQL with pgvector.
+5. **Compare:** cosine similarity with the previous crawl feeds a Sequential Probability Ratio Test (SPRT) for that zone.
+6. **Summarise and notify:** on a detected change, the Anthropic API writes a short summary, and the result is posted to your webhook.
+7. **Handle failures:** a failed webhook is retried after 5 and 25 seconds. After three failed attempts it goes to a durable dead letter queue.
+
+### Change detection settings
+
+| Setting | Value |
+|---|---|
+| Target false positive rate (alpha) | 0.05 |
+| Target false negative rate (beta) | 0.20 |
+| Baseline | last 30 similarity scores for the zone |
+| Cold start | no decision until a zone has 10 scores |
+
+SPRT adds up evidence across crawls when a drop in similarity is ambiguous. A clear drop below the zone's usual range can trigger an alert in a single crawl.
+
+## Tech stack
+
+Python, FastAPI, Playwright, BeautifulSoup, sentence-transformers, PostgreSQL, pgvector, SQLAlchemy, RabbitMQ (pika), NumPy, SciPy, httpx, Anthropic API, pytest
+
+## Running it locally
+
+You need Python 3.10 or later and Docker.
+
 ```bash
-./setup.sh
+git clone https://github.com/harshvarchog/semantic-crawler.git
+cd semantic-crawler
+
+# PostgreSQL and RabbitMQ
+docker compose up -d postgres rabbitmq
+docker compose exec postgres psql -U postgres -d semantic_crawler -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
+# Python environment
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+pip install fastapi uvicorn SQLAlchemy psycopg2-binary pgvector pika playwright beautifulsoup4 sentence-transformers numpy scipy anthropic httpx python-dotenv pytest
+playwright install chromium
 ```
 
-The setup script will:
-- Create virtual environment
-- Install dependencies
-- Install Playwright Chromium browser
-- Create .env from template
+Create a `.env` file:
 
-### Configure Environment
-
-Edit `.env`:
 ```bash
-DATABASE_URL=postgresql://postgres:password@localhost:5432/semantic_crawler
-ANTHROPIC_API_KEY=sk-ant-xxx...
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/semantic_crawler
+ANTHROPIC_API_KEY=your_key_here
 ```
 
-### Initialize Database
+Create the tables, then start the API and the worker in separate terminals:
 
 ```bash
 python -m app.models
-```
-
-### Run Services
-
-Start each in a separate terminal (activate venv first):
-
-```bash
-# Terminal 1: API
-uvicorn app.main:app --reload --port 8000
-
-# Terminal 2: Crawler Worker
+uvicorn app.main:app --port 8000
 python -m workers.crawler
-
-# Terminal 3: DLQ Worker
-python -m workers.dlq_worker --run
 ```
 
----
-
-## 📡 API Usage
-
-### Monitor a URL
+## Using it
 
 ```bash
 curl -X POST http://localhost:8000/monitor \
   -H "Content-Type: application/json" \
-  -d '{
-    "url": "https://example.com/pricing",
-    "webhook_url": "https://your-endpoint.com/webhook",
-    "zones_to_watch": ["Pricing", "Features"]
-  }'
+  -d '{"url": "https://example.com", "webhook_url": "https://your-server.com/webhook"}'
 ```
 
-**Response:**
-```json
-{
-  "status": "queued",
-  "message": "URL accepted and queued for monitoring"
-}
-```
+Each request runs one crawl. Send it again, for example from a cron job, to build up the history the detector needs.
 
-### Check DLQ Stats
+| Endpoint | Purpose |
+|---|---|
+| `POST /monitor` | Queue a crawl |
+| `GET /health` | Health check |
+| `GET /dlq/stats` | Number of failed deliveries waiting |
+| `DELETE /dlq/purge` | Clear the dead letter queue |
 
-```bash
-curl http://localhost:8000/dlq/stats
-```
-
-### Peek at Failed Deliveries
-
-```bash
-curl http://localhost:8000/dlq/messages?limit=10
-```
-
-### Retry Failed Webhook
-
-```bash
-curl -X POST http://localhost:8000/dlq/messages/{delivery_tag}/retry
-```
-
-### Purge DLQ
-
-```bash
-curl -X DELETE http://localhost:8000/dlq/purge
-```
-
----
-
-## 🏗️ Architecture
-
-The system splits pages into semantic zones, generates 384-dimensional embeddings, and uses Sequential Probability Ratio Testing (SPRT) to detect changes:
-
-- **α = 0.05**: 5% false positive rate
-- **β = 0.20**: 20% false negative rate
-- **Baseline window**: Last 30 observations
-- **Cold start**: Requires 10 observations before testing
-
-When a change is detected:
-1. LLM generates 2-3 sentence summary
-2. Webhook delivered with exponential backoff (5s, 25s, 125s)
-3. Failed deliveries route to DLQ
-4. DLQ worker retries up to 3 more times
-
-### Webhook Payload
-
-When a change is detected, you'll receive:
+Interactive docs are at `http://localhost:8000/docs`. Example webhook payload:
 
 ```json
 {
   "event": "semantic_change_detected",
   "url": "https://example.com/pricing",
   "zone_name": "Pricing Plans",
-  "similarity_score": 0.72,
+  "similarity_score": 0.88,
   "sprt_state": "change_detected",
   "log_sum": 3.84,
-  "summary": "The Basic plan price increased from $9/mo to $12/mo. The Enterprise plan now includes unlimited API calls. A new Pro plan was added at $29/mo.",
+  "summary": "The Basic plan price increased from $9 to $12 per month.",
   "old_text": "...",
   "new_text": "..."
 }
 ```
 
----
-
-## 🧪 Development
-
-### Run Tests
+## Tests
 
 ```bash
-pytest tests/
+python -m pytest tests/
 ```
 
-### Project Structure
+The tests cover zone extraction, embeddings and the SPRT engine. Two SPRT tests currently fail because of the first issue below.
+
+## Known issues
+
+- Very large drops in similarity are reported as `collecting` instead of `change_detected`, because the baseline probability underflows to zero.
+- Messages in the dead letter queue don't include the webhook address, so the retry worker (`workers/dlq_worker.py`) and retry endpoint can't redeliver them yet.
+- `zones_to_watch` is accepted by the API but not applied by the worker.
+- RabbitMQ is always contacted on `localhost`, so the API and workers don't run inside Docker Compose yet.
+- `requirements.txt` has conflicting version pins. Use the install command above.
+
+## Project structure
 
 ```
-semantic_crawler/
-├── app/
-│   ├── main.py           # FastAPI endpoints
-│   ├── models.py         # Database models
-│   ├── embeddings.py     # Vector generation
-│   ├── sprt.py           # Statistical testing
-│   ├── llm.py            # Claude summarization
-│   └── webhook.py        # Delivery logic
-├── workers/
-│   ├── crawler.py        # Main worker
-│   └── dlq_worker.py     # DLQ processor
-├── tests/
-├── docker-compose.yml
-├── Dockerfile
-├── requirements.txt
-└── .env.example
+app/
+  main.py          API endpoints
+  models.py        database tables
+  embeddings.py    embeddings and cosine similarity
+  sprt.py          change detection
+  llm.py           change summaries
+  webhook.py       delivery, retries and dead letter queue
+workers/
+  crawler.py       crawl worker
+  dlq_worker.py    dead letter queue worker
+tests/
 ```
 
----
-
-## 🔑 Key Features
-
-- **Semantic Zone Detection**: Splits pages by HTML5 semantic tags and headings
-- **JavaScript Rendering**: Full Playwright browser for SPA support
-- **Statistical Rigor**: SPRT provides guaranteed false positive rates
-- **LLM Summaries**: Human-readable change descriptions
-- **Reliable Delivery**: Exponential backoff + DLQ + manual retry API
-- **Production Ready**: Docker Compose, health checks, persistent queues
-
----
-
-## 📊 Build Stages
-
-- [x] Stage 1 — Git + GitHub setup
-- [x] Stage 2 — FastAPI endpoint
-- [x] Stage 3 — PostgreSQL + pgvector
-- [x] Stage 4 — RabbitMQ + workers
-- [x] Stage 5 — Playwright + chunker
-- [x] Stage 6 — Embeddings + similarity
-- [x] Stage 7 — SPRT engine
-- [x] Stage 8 — LLM diff + webhook
-- [x] Stage 9 — Retry logic + DLQ
-
----
-
-## 📝 License
-
-MIT
+More detail: [design notes](PROJECT.md) and [API reference](API.md).
